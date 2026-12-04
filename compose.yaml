@@ -1,0 +1,284 @@
+services:
+  configurator:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: 'no'
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      redis-queue:
+        condition: service_healthy
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    platform: linux/amd64
+    entrypoint:
+    - bash
+    - -ec
+    command:
+    - |
+      ls -1 apps > sites/apps.txt; bench set-config -g db_host $$DB_HOST; bench set-config -gp db_port $$DB_PORT; bench set-config -g redis_cache "redis://$$REDIS_CACHE"; bench set-config -g redis_queue "redis://$$REDIS_QUEUE"; bench set-config -g redis_socketio "redis://$$REDIS_QUEUE"; bench set-config -gp socketio_port $$SOCKETIO_PORT; bench set-config -g chromium_path /usr/lib/chromium/chromium-headless-shell;
+    environment:
+      DB_HOST: db
+      DB_PORT: '3306'
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SOCKETIO_PORT: '9000'
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  backend:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    platform: linux/amd64
+    environment:
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+      GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-120}
+      FORWARDED_ALLOW_IPS: '*'
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  frontend:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: unless-stopped
+    platform: linux/amd64
+    command:
+    - nginx-entrypoint.sh
+    stop_signal: SIGQUIT
+    stop_grace_period: 10s
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      NGINX_LISTEN_PORT: ${NGINX_LISTEN_PORT:-8080}
+      TRUST_UPSTREAM_FORWARDED_PROTO: 'on'
+      FRAPPE_SITE_NAME_HEADER: erp.felixuhmann.com
+      UPSTREAM_REAL_IP_ADDRESS: ${UPSTREAM_REAL_IP_ADDRESS:-127.0.0.1}
+      UPSTREAM_REAL_IP_HEADER: ${UPSTREAM_REAL_IP_HEADER:-X-Forwarded-For}
+      UPSTREAM_REAL_IP_RECURSIVE: ${UPSTREAM_REAL_IP_RECURSIVE:-off}
+      PROXY_READ_TIMEOUT: ${PROXY_READ_TIMEOUT:-120}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-50m}
+      NGINX_WORKER_SHUTDOWN_TIMEOUT: ${NGINX_WORKER_SHUTDOWN_TIMEOUT:-8s}
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+    - backend
+    - websocket
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+    - edge
+    labels:
+      traefik.docker.network: ${TRAEFIK_NETWORK:-dokploy-network}
+  websocket:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    platform: linux/amd64
+    command:
+    - node
+    - /home/frappe/frappe-bench/apps/frappe/socketio.js
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  queue-short:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    platform: linux/amd64
+    command: bench worker --queue short,default
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  queue-long:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    platform: linux/amd64
+    command: bench worker --queue long,default,short
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  scheduler:
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    pull_policy: missing
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    platform: linux/amd64
+    command: bench schedule
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  db:
+    image: mariadb:11.8@sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24
+    healthcheck:
+      test:
+      - CMD
+      - healthcheck.sh
+      - --connect
+      - --innodb_initialized
+      start_period: 30s
+      interval: 5s
+      timeout: 5s
+      retries: 36
+    restart: unless-stopped
+    command:
+    - --character-set-server=utf8mb4
+    - --collation-server=utf8mb4_unicode_ci
+    - --skip-character-set-client-handshake
+    - --innodb-snapshot-isolation=OFF
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Set a unique randomly generated secret}
+    volumes:
+    - db-data:/var/lib/mysql
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  redis-cache:
+    image: redis:8.6-alpine@sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137
+    restart: unless-stopped
+    healthcheck:
+      test:
+      - CMD
+      - redis-cli
+      - ping
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  redis-queue:
+    image: redis:8.6-alpine@sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137
+    restart: unless-stopped
+    volumes:
+    - redis-queue-data:/data
+    healthcheck:
+      test:
+      - CMD
+      - redis-cli
+      - ping
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+  create-site:
+    profiles:
+    - bootstrap
+    image: ${APP_IMAGE:?Set the CI-built image digest}
+    platform: linux/amd64
+    entrypoint:
+    - bash
+    - -ec
+    command:
+    - |
+      site=erp.felixuhmann.com
+      if test -e "sites/$$site"; then echo 'Site directory exists. STOP: inspect list-apps; do not overwrite or blindly retry.' >&2; exit 2; fi
+      bench new-site "$$site" --db-type mariadb --db-host db --db-port 3306 --db-root-username root --mariadb-user-host-login-scope='%' --install-app erpnext --install-app crm
+      bench --site "$$site" set-config host_name "https://$$site"
+      bench --site "$$site" enable-scheduler
+      bench --site "$$site" list-apps
+    volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    restart: 'no'
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+    - bench
+volumes:
+  sites:
+    name: felix_frappe16_sites
+  db-data:
+    name: felix_frappe16_db_data
+  logs:
+    name: felix_frappe16_logs
+  redis-queue-data:
+    name: felix_frappe16_redis_queue_data
+networks:
+  bench: {}
+  edge:
+    external: true
+    name: ${TRAEFIK_NETWORK:-dokploy-network}
